@@ -11,7 +11,13 @@ exit /b
 #>
 
 # =====================================================================
-#  OLLAMA MANAGER PRO  v3.2
+#  OLLAMA MANAGER PRO  v3.4
+#  - NUEVO 3.4: "Mejor para mi equipo" oculta los modelos que no caben y los recomendados de
+#    "Mi equipo" solo marcan los que de verdad corren (memoria y disco reales), eligiendo el
+#    modelo mas capaz que cabe en cada categoria
+#  - NUEVO 3.3: catalogo ampliado a 158 modelos (qwen4, qwen3.8, qwen3.6, gemma4, inkling-2-mini,
+#    nemotron 3.5, granite 4.2, bonsai-2, llama4, molmo3, medgemma2, qwen3-coder-next, flint-1.1,
+#    d3, embeddinggemma-2 y mas); soporte de Ollama 0.40 (carpeta manifests-v2)
 #  - NUEVO 3.2: cola persistente (reanuda sola al abrir), pausa/reanudar, ver/ordenar cola,
 #    búsqueda en internet (ollama.com + Hugging Face) cuando un modelo no está, límite de
 #    velocidad, proxy, notificaciones de Windows, aviso de nueva versión de Ollama, instancia única
@@ -37,7 +43,7 @@ $AppName = 'Ollama Manager Pro'
 $createdNew = $false
 try { $Script:AppMutex = New-Object System.Threading.Mutex($true,'Local\OllamaManagerPro_Instancia',[ref]$createdNew) } catch { $createdNew = $true }
 if (-not $createdNew) { [void][System.Windows.Forms.MessageBox]::Show('Ollama Manager Pro ya está abierto. Usa la ventana existente (puede estar minimizada en la barra de tareas).',$AppName,'OK','Information'); return }
-$AppVer  = '3.2'
+$AppVer  = '3.4'
 
 # ---------------- Colores y fuentes ----------------
 $Col = @{
@@ -138,6 +144,32 @@ function Join-ModelId([string]$hst,[string]$ns,[string]$nm,[string]$tag){
 }
 function Get-RegUrl($p,[string]$defaultReg){ if ($p.host -eq 'registry.ollama.ai') { return $defaultReg } return ('https://' + $p.host) }
 function Get-LocalManifestPath([string]$modelsRoot,$p){ return (Join-Path $modelsRoot ('manifests\{0}\{1}\{2}\{3}' -f $p.host,$p.ns,$p.name,$p.tag)) }
+# Ollama 0.40 guarda los modelos nuevos en manifests-v2 con el host canonico ollama.com.
+# Estas funciones miran las dos carpetas y los dos nombres de host.
+function Get-ManifestCandidates([string]$modelsRoot,$p){
+  $hosts = @($p.host); if ($p.host -eq 'registry.ollama.ai') { $hosts = @('registry.ollama.ai','ollama.com') }
+  foreach ($h in $hosts) {
+    (Join-Path $modelsRoot ('manifests\{0}\{1}\{2}\{3}' -f $h,$p.ns,$p.name,$p.tag))
+    (Join-Path $modelsRoot ('manifests-v2\{0}\{1}\{2}\{3}' -f $h,$p.ns,$p.name,$p.tag))
+  }
+}
+function Get-ExistingManifest([string]$modelsRoot,$p){
+  foreach ($c in @(Get-ManifestCandidates $modelsRoot $p)) { if (Test-Path -LiteralPath $c -PathType Leaf) { return $c } }
+  return $null
+}
+function Expand-ManifestBlobs([string]$modelsRoot,$mj){
+  if (-not $mj.manifests) { return $mj }
+  $pick = $null
+  foreach ($m in @($mj.manifests)) {
+    $os = ''; if ($m.platform) { $os = [string]$m.platform.os }
+    if ($os -eq 'darwin' -or ([string]$m.mediaType) -match 'mlx') { continue }
+    $pick = $m; break
+  }
+  if (-not $pick) { $pick = @($mj.manifests)[0] }
+  $bd = Join-Path (Join-Path $modelsRoot 'blobs') ('sha256-' + ([string]$pick.digest).Split(':')[1])
+  if (-not (Test-Path -LiteralPath $bd)) { return $null }
+  try { return (Get-Content -LiteralPath $bd -Raw | ConvertFrom-Json) } catch { return $null }
+}
 function Get-ManifestBlobs($mj){
   $seen = @{}
   if ($mj.config -and $mj.config.digest) { $seen[[string]$mj.config.digest] = $true; @{ digest=[string]$mj.config.digest; size=[int64]$mj.config.size } }
@@ -158,7 +190,14 @@ function Get-RegistryManifest([string]$curl,[string]$defaultReg,[string]$id,[str
       if ($os -eq 'darwin' -or ([string]$m.mediaType) -match 'mlx') { continue }
       $pick = $m; break
     }
-    if (-not $pick) { $pick = @($mj.manifests)[0] }
+    if (-not $pick) {
+      # Solo hay builds para Apple Silicon: no se puede instalar en Windows.
+      $tot = @($mj.manifests).Count
+      $soloMac = @($mj.manifests | Where-Object { ([string]$_.platform.os) -eq 'darwin' -or ([string]$_.mediaType) -match 'mlx' }).Count
+      Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+      if ($soloMac -ge $tot) { return '415' }
+      $pick = @($mj.manifests)[0]
+    }
     $url2 = '{0}/v2/{1}/{2}/manifests/{3}' -f $reg,$p.ns,$p.name,$pick.digest
     $code = [string](& $curl @CurlX -s -L --connect-timeout 20 --max-time 120 -H $acc -o $tmp -w '%{http_code}' $url2)
     if ($code -ne '200') { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; return $code }
@@ -167,19 +206,26 @@ function Get-RegistryManifest([string]$curl,[string]$defaultReg,[string]$id,[str
   return '200'
 }
 function Get-ManifestMap([string]$modelsRoot){
-  $map = @{}; $root = Join-Path $modelsRoot 'manifests'
-  if (-not (Test-Path -LiteralPath $root)) { return $map }
-  foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue)) {
-    try {
-      $rel = $f.FullName.Substring($root.Length).TrimStart('\'); $pp = $rel.Split('\')
-      if ($pp.Count -ne 4) { continue }
-      if ($pp[3] -match '\.(tmp|part)$') { continue }
-      $id = Join-ModelId $pp[0] $pp[1] $pp[2] $pp[3]
-      $mj = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
-      $bl = @(Get-ManifestBlobs $mj); [int64]$sz = 0; $dg = @()
-      foreach ($b in $bl) { $sz += $b.size; $dg += $b.digest }
-      $map[$id] = @{ bytes=$sz; date=$f.LastWriteTime; path=$f.FullName; digests=$dg; key=((@($dg) | Sort-Object) -join ',') }
-    } catch {}
+  $map = @{}
+  foreach ($sub in @('manifests-v2','manifests')) {
+    $root = Join-Path $modelsRoot $sub
+    if (-not (Test-Path -LiteralPath $root)) { continue }
+    foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+      try {
+        $rel = $f.FullName.Substring($root.Length).TrimStart('\'); $pp = $rel.Split('\')
+        if ($pp.Count -ne 4) { continue }
+        if ($pp[3] -match '\.(tmp|part)$') { continue }
+        $hst = $pp[0]; if ($hst -eq 'ollama.com') { $hst = 'registry.ollama.ai' }
+        $id = Join-ModelId $hst $pp[1] $pp[2] $pp[3]
+        if ($map.ContainsKey($id)) { continue }
+        $mj = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
+        $mj = Expand-ManifestBlobs $modelsRoot $mj
+        if ($null -eq $mj) { continue }
+        $bl = @(Get-ManifestBlobs $mj); [int64]$sz = 0; $dg = @()
+        foreach ($b in $bl) { $sz += $b.size; $dg += $b.digest }
+        $map[$id] = @{ bytes=$sz; date=$f.LastWriteTime; path=$f.FullName; digests=$dg; key=((@($dg) | Sort-Object) -join ',') }
+      } catch {}
+    }
   }
   return $map
 }
@@ -324,6 +370,28 @@ olmo-3:7b|General|OLMo 3 7B|Denso|7|7|4.5|Chat,Razonamiento,Herramientas|0|Uso g
 llama3.3:70b|General|Llama 3.3 70B|Denso|70|70|43|Chat,Herramientas,Multilingue|0|Calidad de modelo grande; requiere 64 GB o mas de memoria.|Muy capaz; solo estaciones potentes
 gpt-oss:120b|General|GPT-OSS 120B|MoE (5.1B activos)|117|5.1|65|Chat,Codigo,Herramientas,Razonamiento|0|Servidores o estaciones con 80 GB o mas de memoria.|Nivel muy alto; enorme
 qwen3.5:122b|General|Qwen3.5 122B-A10B|MoE multimodal (10B activos)|122|10|81|Chat,Vision,Codigo,Herramientas,Razonamiento,Multilingue|0|Servidores con mucha memoria.|Calidad de frontera en local
+# ---------- USO GENERAL: GENERACION 2026 ----------
+qwen4:35b-a3b|General|Qwen4 35B-A3B|MoE multimodal (3B activos)|35|3|34.44|Chat,Vision,Codigo,Herramientas,Razonamiento,Multilingue|1|Agentes de codigo y trabajo largo, con 1M de contexto.|Ultimo modelo de Alibaba: piensa como uno grande y corre rapido
+gemma4:latest|General|Gemma 4 (latest = E4B)|Multimodal eficiente (4B efectivos)|8|4|6.6|Chat,Vision,Audio,Herramientas,Razonamiento,Multilingue|0|Version por defecto de Gemma 4 (la misma que gemma4:e4b).|Facil de recordar: el alias latest
+qwen3.8:27b|General|Qwen3.8 27B|Denso multimodal|27|27|16.52|Chat,Vision,Codigo,Herramientas,Razonamiento,Multilingue|1|Programacion, trabajo profesional y agentes largos (256K).|Ultima generacion Qwen para uso diario
+qwen3.6:35b|General|Qwen3.6 35B-A3B|MoE multimodal (3B activos)|35|3|21.07|Chat,Vision,Codigo,Herramientas,Razonamiento,Multilingue|0|Codigo de agentes con razonamiento conservado.|MoE: calidad alta con 32 GB de RAM
+qwen3.6:27b|General|Qwen3.6 27B|Denso multimodal|27|27|16.55|Chat,Vision,Codigo,Herramientas,Razonamiento,Multilingue|0|Codigo estable y respuestas rapidas.|Generacion anterior; buen equilibrio
+inkling-2-mini:26b-a5b|General|Inkling 2 Mini 26B-A5B|MoE multimodal (5.4B activos)|26|5.4|17.71|Chat,Vision,Codigo,Herramientas,Razonamiento|0|Trabajo de agentes muy largo (1M de contexto).|De Thinking Machines; su autor la publico primero para Apple Silicon
+muse-glimmer:30b|General|Muse Glimmer 30B|Denso multimodal|30|30|16.91|Chat,Vision,Herramientas,Razonamiento|0|Asistente general con vision y 128K.|Alternativa de 30B con vision
+nemotron-3.5-lightning:30b-a3b|General|Nemotron 3.5 Lightning|MoE (3B activos)|30|3|23.68|Chat,Codigo,Herramientas,Razonamiento|0|Agentes rapidos con 1M de contexto.|De NVIDIA con licencia abierta
+nemotron-3.5-bolt:e4b|General|Nemotron 3.5 Bolt E4B|Multimodal eficiente|8|4|7.37|Chat,Vision,Herramientas,Razonamiento|1|Vision y herramientas en una GPU de 8 GB.|Basado en Gemma 4; ligero y con modelo borrador
+granite4.2:3b|General|IBM Granite 4.2 3B|Hibrido|3|3|2.09|Chat,Herramientas,Multilingue|0|RAG y extraccion de datos en equipos pequenos.|Apache 2.0, orientado a empresa
+granite4.2:8b|General|IBM Granite 4.2 8B|Hibrido|8|8|4.98|Chat,Codigo,Herramientas,Multilingue|1|Documentos, RAG y agentes de empresa.|Fiable y con licencia permisiva
+granite4.2:30b|General|IBM Granite 4.2 30B|Hibrido|30|30|16.5|Chat,Codigo,Herramientas,Razonamiento|0|Maxima calidad Granite para empresa.|Necesita 32 GB o una GPU grande
+bonsai-2:4b|General|Bonsai 2 4B|Pesos ternarios|4|4|1.47|Chat,Vision,Herramientas|0|Asistente multimodal en equipos modestos.|Ocupa muy poco gracias a los pesos ternarios
+bonsai-2:9b|General|Bonsai 2 9B|Pesos ternarios|9|9|2.96|Chat,Vision,Herramientas,Razonamiento|1|Vision y razonamiento con solo 3 GB de disco.|Calidad de 9B con un tercio del tamano
+bonsai-2:27b|General|Bonsai 2 27B|Pesos ternarios|27|27|7.69|Chat,Vision,Herramientas,Razonamiento|1|Casi 30B que caben en 8 GB de VRAM.|El 27B mas pequeno que puedes descargar
+lfm3:1.7b|General|LFM3 1.7B|Denso|1.7|1.7|1.02|Chat,Herramientas,Razonamiento|0|Respuestas rapidas, clasificacion y resumen.|Ligero de Liquid AI
+llama3.1:70b|General|Llama 3.1 70B|Denso|70|70|39.6|Chat,Herramientas,Multilingue|0|Calidad alta con el soporte de miles de tutoriales.|Clasico de Meta; necesita 64 GB
+llama4:scout|General|Llama 4 Scout|MoE multimodal (17B activos)|109|17|62.81|Chat,Vision,Herramientas,Razonamiento|0|Vision y contexto muy largo en una estacion potente.|MoE de Meta; mucha memoria
+llama4:maverick|General|Llama 4 Maverick|MoE multimodal (17B activos)|400|17|228.03|Chat,Vision,Herramientas,Razonamiento|0|Tope de gama de Meta en local.|Enorme: solo para 256 GB o mas
+qwen3:0.6b|General|Qwen3 0.6B|Denso|0.6|0.6|0.49|Chat|0|Clasificar, extraer y probar en cualquier PC.|El mas pequeno de Qwen3
+gemma3:270m|General|Gemma 3 270M|Denso|0.27|0.27|0.27|Chat|0|Clasificar y probar en cualquier equipo.|Minusculo; corre en CPU
 # ---------- VISION (analizar imagenes / video / documentos) ----------
 qwen3-vl:2b|Vision|Qwen3-VL 2B|Denso + vision|2|2|1.9|Vision,Video,OCR,Chat,Herramientas|0|Describir imagenes y leer texto en capturas con muy pocos recursos.|Vision ultraligera
 qwen3-vl:4b|Vision|Qwen3-VL 4B|Denso + vision|4|4|3.3|Vision,Video,OCR,Chat,Codigo,Herramientas|1|Analizar imagenes y video; generar HTML a partir de una captura.|Vision rapida; cabe en tu GPU
@@ -347,6 +415,14 @@ moondream:1.8b|Vision|Moondream 1.8B|Denso + vision|1.8|1.8|1.7|Vision,Chat|1|Re
 granite3.2-vision:2b|Vision|Granite 3.2 Vision 2B|Denso + vision|2|2|2.4|Vision,OCR,Chat,Herramientas|0|Extraer datos de documentos, tablas y graficos.|Especialista en documentos
 deepseek-ocr:3b|Vision|DeepSeek-OCR 3B|OCR multimodal|3|3|6.7|Vision,OCR|0|Convertir documentos escaneados e imagenes a texto/Markdown.|OCR de alta precision
 glm-ocr:latest|Vision|GLM-OCR|OCR multimodal|1|1|2.2|Vision,OCR,Herramientas|0|Reconocimiento de texto en imagenes y PDFs escaneados.|OCR moderno y ligero
+# ---------- VISION: GENERACION 2026 ----------
+molmo3:4b|Vision|Molmo 3 4B|Denso + vision|4|4|4.23|Vision,Chat|0|Entender varias imagenes y relaciones espaciales.|De Ai2; publicada primero para Apple Silicon
+molmo3:8b|Vision|Molmo 3 8B|Denso + vision|8|8|6.91|Vision,Chat|0|Vision mas precisa y lectura de escenas 3D.|De Ai2; publicada primero para Apple Silicon
+medgemma2:e4b|Vision|MedGemma 2 E4B|Medico multimodal|8|4|6.18|Vision,Chat,Razonamiento|0|Estudiar textos e imagenes medicas (orientativo).|No sustituye a un profesional
+medgemma2:26b|Vision|MedGemma 2 26B|Medico multimodal|26|4|17.45|Vision,Chat,Razonamiento|0|Casos clinicos de mayor complejidad (orientativo).|Maxima calidad medica local
+gemma3n:e2b|Vision|Gemma 3n E2B|Multimodal movil|5|2|7.3|Vision,Audio,Chat,Multilingue|0|Imagen y audio en equipos modestos.|Eficiente en memoria
+qwen3-vl:235b|Vision|Qwen3-VL 235B|MoE + vision (22B activos)|235|22|133.43|Vision,Video,OCR,Chat,Razonamiento|0|Analisis masivo de documentos y video.|Solo servidores grandes
+llama3.2-vision:90b|Vision|Llama 3.2 Vision 90B|Denso + vision|90|90|50.87|Vision,Chat|0|Imagenes dificiles con mucha precision.|Necesita 64 GB o mas
 # ---------- PROGRAMACION ----------
 qwen3-coder:30b|Codigo|Qwen3 Coder 30B-A3B|MoE (3B activos)|30|3|19|Codigo,Herramientas|1|Programar, revisar repositorios y agentes de codigo.|El mejor para programar en un PC de 32 GB
 qwen2.5-coder:1.5b|Codigo|Qwen2.5 Coder 1.5B|Denso|1.5|1.5|1.0|Codigo|0|Autocompletado de codigo en el editor (Continue, etc.).|Latencia minima para autocompletar
@@ -366,6 +442,16 @@ opencoder:8b|Codigo|OpenCoder 8B|Denso|8|8|4.7|Codigo|0|Codigo con modelo totalm
 sqlcoder:7b|Codigo|SQLCoder 7B|Denso|7|7|4.1|Codigo|0|Convertir preguntas en consultas SQL.|Especialista en SQL
 granite-code:8b|Codigo|Granite Code 8B|Denso|8|8|4.6|Codigo|0|Codigo empresarial (IBM).|Licencia permisiva
 yi-coder:9b|Codigo|Yi-Coder 9B|Denso|9|9|5.0|Codigo|0|Codigo con contexto largo.|Bueno leyendo archivos grandes
+# ---------- PROGRAMACION: GENERACION 2026 ----------
+qwen3-coder-next:latest|Codigo|Qwen3 Coder Next 80B|MoE (3B activos)|80|3|48.19|Codigo,Herramientas,Chat|1|Agentes de codigo de ultima generacion (256K).|Lo mas nuevo para programar en local
+flint-1.1:latest|Codigo|Flint 1.1 40B|MoE (2.5B activos)|40|2.5|22.51|Codigo,Herramientas,Razonamiento|0|Agentes de codigo con 256K de contexto.|De Recursive; rapido por ser MoE
+laguna-xs-2.1:latest|Codigo|Laguna XS 2.1 33B|MoE (3B activos)|33|3|18.88|Codigo,Herramientas,Razonamiento|0|Trabajo de agentes de codigo (256K).|Revisa el aviso de su autor sobre macOS
+north-mini-code-1.0:latest|Codigo|North Mini Code 1.0|MoE (3B activos)|30|3|17.32|Codigo,Herramientas,Razonamiento|0|Codigo con 488K de contexto.|De Cohere; Apache 2.0 con condiciones
+ripple-preview:65b|Codigo|Ripple Preview 65B|Denso|65|65|36.13|Codigo,Herramientas,Razonamiento|0|Codigo de agentes con contexto de 1M.|Muy grande: 48 GB o mas
+ornith:9b|Codigo|Ornith 9B|Denso|9|9|5.24|Codigo,Herramientas,Razonamiento|1|Programar con contexto largo en una GPU de 8 GB.|Licencia MIT
+ornith:35b|Codigo|Ornith 35B|Denso|35|35|19.71|Codigo,Herramientas,Razonamiento|0|Mas precision en proyectos grandes.|Usa GPU + RAM
+mimo-v2.6:9b|Codigo|MiMo 2.6 9B|Denso + vision|9|9|6.1|Codigo,Vision,Herramientas,Razonamiento|1|Codigo que tambien lee capturas (256K).|De Xiaomi; licencia MIT
+qwen2.5-coder:0.5b|Codigo|Qwen2.5 Coder 0.5B|Denso|0.5|0.5|0.37|Codigo|0|Autocompletado en equipos muy justos.|Minimo consumo
 # ---------- RAZONAMIENTO / MATEMATICAS ----------
 deepseek-r1:1.5b|Razonamiento|DeepSeek R1 1.5B|Destilado|1.5|1.5|1.1|Razonamiento|0|Razonamiento paso a paso en equipos minimos.|Muestra su cadena de pensamiento
 deepseek-r1:7b|Razonamiento|DeepSeek R1 7B|Destilado|7|7|4.7|Razonamiento,Codigo|0|Logica y matematicas paso a paso.|Razonamiento visible
@@ -381,6 +467,8 @@ openthinker:7b|Razonamiento|OpenThinker 7B|Destilado|7|7|4.7|Razonamiento|0|Razo
 exaone-deep:7.8b|Razonamiento|EXAONE Deep 7.8B|Denso|7.8|7.8|4.8|Razonamiento,Codigo|0|Matematicas y codigo razonados.|Fuerte en matematicas
 mathstral:7b|Razonamiento|Mathstral 7B|Denso|7|7|4.1|Razonamiento|0|Matematicas y ciencias.|Especialista matematico
 qwen2-math:7b|Razonamiento|Qwen2 Math 7B|Denso|7|7|4.4|Razonamiento|0|Resolver ejercicios de matematicas.|Matematicas competitivas
+deepseek-r1:70b|Razonamiento|DeepSeek R1 70B|Destilado|70|70|39.6|Razonamiento,Codigo|0|Razonamiento casi de frontera.|Necesita 64 GB de memoria
+deepseek-r1:671b|Razonamiento|DeepSeek R1 671B|MoE (37B activos)|671|37|376.65|Razonamiento,Codigo|0|Solo servidores de 512 GB o mas.|Tope absoluto; descarga enorme
 # ---------- EMBEDDINGS (busqueda semantica / RAG offline) ----------
 nomic-embed-text:latest|Embeddings|Nomic Embed Text|Embeddings|0.14|0.14|0.27|Embeddings|1|Indexar tus documentos para buscar por significado (RAG).|Estandar de facto en apps RAG
 mxbai-embed-large:335m|Embeddings|MxBai Embed Large|Embeddings|0.34|0.34|0.67|Embeddings|0|Embeddings de alta calidad en ingles.|Muy preciso en busquedas
@@ -393,6 +481,8 @@ all-minilm:33m|Embeddings|All-MiniLM|Embeddings|0.03|0.03|0.07|Embeddings|0|Embe
 snowflake-arctic-embed2:568m|Embeddings|Arctic Embed 2|Embeddings|0.57|0.57|1.2|Embeddings,Multilingue|0|Busqueda multilingue empresarial.|Robusto en recuperacion
 granite-embedding:278m|Embeddings|Granite Embedding 278M|Embeddings|0.28|0.28|0.56|Embeddings,Multilingue|0|Embeddings multilingues de IBM.|Licencia permisiva
 paraphrase-multilingual:278m|Embeddings|Paraphrase Multilingual|Embeddings|0.28|0.28|0.56|Embeddings,Multilingue|0|Similitud de frases en 50+ idiomas.|Bueno detectando parafrasis
+embeddinggemma-2:270m|Embeddings|EmbeddingGemma 2 270M|Embeddings|0.27|0.27|0.28|Embeddings,Multilingue|0|Busqueda semantica rapida en cualquier PC.|Nueva generacion de Google
+embeddinggemma-2:latest|Embeddings|EmbeddingGemma 2 740M|Embeddings|0.74|0.74|1.2|Embeddings,Multilingue|1|RAG multilingue con imagen y audio.|El mas capaz de la familia
 # ---------- ESPECIALIZADOS ----------
 translategemma:4b|Especializado|TranslateGemma 4B|Traduccion|4|4|3.3|Chat,Multilingue,Vision|0|Traducir textos (y texto en imagenes) entre muchos idiomas.|Traduccion offline de calidad
 translategemma:12b|Especializado|TranslateGemma 12B|Traduccion|12|12|8.1|Chat,Multilingue,Vision|0|Traduccion profesional offline.|Mayor fidelidad de traduccion
@@ -403,6 +493,11 @@ command-r7b:7b|Especializado|Command R7B|RAG|7|7|5.1|Chat,Herramientas,Multiling
 duckdb-nsql:7b|Especializado|DuckDB NSQL 7B|Texto a SQL|7|7|3.8|Codigo|0|Preguntas en lenguaje natural a SQL de DuckDB.|SQL analitico
 llama-guard3:1b|Especializado|Llama Guard 3 1B|Moderacion|1|1|1.6|Chat|0|Filtrar contenido inseguro en tus apps.|Moderacion ligera
 medgemma:4b|Especializado|MedGemma 4B|Medico multimodal|4|4|3.3|Vision,Chat|0|Investigacion y estudio de textos e imagenes medicas (orientativo).|Especializado en medicina; no sustituye a un profesional
+medgemma:27b|Especializado|MedGemma 27B|Medico multimodal|27|27|17|Vision,Chat|0|Casos medicos complejos (orientativo).|De Google; revisa las condiciones de uso
+d3:2b|Especializado|D3 2B (decision)|Clasificador|2|2|3.0|Chat|0|Decidir si/no o elegir una etiqueta muy rapido.|Modelo de decision: responde en segundos
+d3:9b|Especializado|D3 9B (decision)|Clasificador|9|9|9.73|Chat|0|Clasificar y puntuar textos con mas precision.|Decision con 9B
+d3:27b|Especializado|D3 27B (decision)|Clasificador|27|27|27.5|Chat,Razonamiento|0|Decisiones dificiles con razonamiento.|El mas preciso de la familia
+phonon:latest|Especializado|Phonon|Voz (texto a audio)|1|1|0.11|Audio|0|Convertir texto en voz sin internet.|TTS local; al principio solo macOS
 '@
 
 function ConvertTo-HT($o){ $h = @{}; foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = $p.Value }; return $h }
@@ -524,7 +619,7 @@ function Get-Fit($e){
   $need = $gb * 1.12 + 0.6; if ($isEmb) { $need = $gb * 1.1 + 0.2 }
   $vram = 0.0; if ($h.GpuOk) { $vram = [Math]::Max(0.0, [double]$h.Vram - 0.7) }
   $ram = [Math]::Max(0.5, [double]$h.Ram * 0.85 - 2.5)
-  $f = @{ need=[Math]::Round($need,1); mode='NoCabe'; gpuFrac=0.0; tps=0.0; ok=$false; speed='No cabe'; disk=($gb -le ([double]$h.Disk - 0.5)) }
+  $f = @{ need=[Math]::Round($need,1); mode='NoCabe'; gpuFrac=0.0; tps=0.0; ok=$false; speed='No cabe'; disk=($gb -le ([double]$h.Disk - 0.5)); budget=[Math]::Round($vram + $ram,1); vram=$vram; ram=$ram }
   if ($vram -gt 0 -and $need -le $vram) { $f.mode = 'GPU'; $f.gpuFrac = 1.0; $f.ok = $true }
   elseif ($need -le ($vram + $ram)) { $f.ok = $true; if ($vram -gt 0.5) { $f.mode = 'Hibrido'; $f.gpuFrac = $vram / $need } else { $f.mode = 'CPU' } }
   if ($f.ok) {
@@ -669,6 +764,7 @@ function Job-Download {
       $code = Get-RegistryManifest $A.Curl $A.Registry $id $manifest
       if ($code -eq '200') { break }
       if ($code -eq '404') { return ('error:El modelo {0} no existe en el registro (404).' -f $id) }
+      if ($code -eq '415') { return ('error:{0} solo tiene version para Apple Silicon (macOS). No se puede usar en Windows.' -f $id) }
       if ($code -eq '000') { St ('Sin conexión. Reintento en {0}s...' -f $A.Wait) } else { St ('El servidor respondió {0}. Reintento en {1}s...' -f $code,$A.Wait) }
       Log 'WARN' ('No se pudo obtener el manifiesto (código {0}); reintentando.' -f $code)
       if (-not (Wait-Retry $A.Wait)) { return 'cancel' }
@@ -715,8 +811,8 @@ function Job-Export {
   $rb = Join-Path $repo 'blobs'; New-Item -ItemType Directory -Force -Path $rb | Out-Null
   $items = @(); $uniq = @{}; [double]$grand = 0
   foreach ($id in $ids) {
-    $p = Split-ModelId $id; $mp = Get-LocalManifestPath $A.Models $p
-    if (-not (Test-Path -LiteralPath $mp)) { Log 'ERROR' ('{0}: no está instalado; se omite.' -f $id); HistP 'Exportar' $id 'Error' 0 'No instalado'; continue }
+    $p = Split-ModelId $id; $mp = Get-ExistingManifest $A.Models $p
+    if (-not $mp) { Log 'ERROR' ('{0}: no está instalado; se omite.' -f $id); HistP 'Exportar' $id 'Error' 0 'No instalado'; continue }
     $bl = @(Get-ManifestBlobs (Get-Content -LiteralPath $mp -Raw | ConvertFrom-Json))
     $miss = 0; [double]$sz = 0
     foreach ($b in $bl) { $sz += $b.size; if ((SizeOf (Join-Path (Join-Path $A.Models 'blobs') ('sha256-' + $b.digest.Split(':')[1]))) -ne $b.size) { $miss++ } }
@@ -800,8 +896,8 @@ function Job-Import {
   New-Item -ItemType Directory -Force -Path $stg, (Join-Path $A.Models 'blobs') | Out-Null
   $items = @(); $uniq = @{}; [double]$grand = 0
   foreach ($id in $ids) {
-    $p = Split-ModelId $id; $rmp = Get-LocalManifestPath $repo $p
-    if (-not (Test-Path -LiteralPath $rmp)) { Log 'ERROR' ('{0}: no está en el repositorio.' -f $id); continue }
+    $p = Split-ModelId $id; $rmp = Get-ExistingManifest $repo $p
+    if (-not $rmp) { Log 'ERROR' ('{0}: no está en el repositorio.' -f $id); continue }
     $bl = @(Get-ManifestBlobs (Get-Content -LiteralPath $rmp -Raw | ConvertFrom-Json))
     $miss = 0; [double]$sz = 0
     foreach ($b in $bl) { $sz += $b.size; $hx = $b.digest.Split(':')[1]; if ((SizeOf (Join-Path (Join-Path $A.Models 'blobs') ('sha256-' + $hx))) -ne $b.size -and (SizeOf (Join-Path (Join-Path $repo 'blobs') ('sha256-' + $hx))) -ne $b.size) { $miss++ } }
@@ -854,7 +950,7 @@ function Job-Verify {
     $n++; if (Cancelled) { return 'cancel' }
     St ('Verificando {0} ({1} de {2})...' -f $id,$n,$ids.Count)
     Prog $n $ids.Count 0 ('Modelo {0} de {1}' -f $n,$ids.Count)
-    $p = Split-ModelId $id; $mp = Get-LocalManifestPath $A.Models $p
+    $p = Split-ModelId $id; $mp = Get-ExistingManifest $A.Models $p
     $miss = @(); $bad = @(); [double]$sz = 0
     try {
       $bl = @(Get-ManifestBlobs (Get-Content -LiteralPath $mp -Raw | ConvertFrom-Json))
@@ -884,7 +980,7 @@ function Job-Updates {
     $n++; if (Cancelled) { return 'cancel' }
     St ('Consultando {0} ({1} de {2})...' -f $id,$n,$ids.Count)
     Prog $n $ids.Count 0 ('Modelo {0} de {1}' -f $n,$ids.Count)
-    $p = Split-ModelId $id; $mp = Get-LocalManifestPath $A.Models $p
+    $p = Split-ModelId $id; $mp = Get-ExistingManifest $A.Models $p
     $tmp = Join-Path $A.Base ('upd-' + [Guid]::NewGuid().ToString('N') + '.json')
     $st = ''; $lvl = 'warn'; [double]$rsz = 0
     try {
@@ -1405,7 +1501,7 @@ $catSideFlow.Controls.Add((New-SideLbl 'BUSCAR'))
 $txtSearch = New-Txt 236 ''; $catSideFlow.Controls.Add($txtSearch)
 $catSideFlow.Controls.Add((New-SideLbl 'ORDENAR POR'))
 $cmbSort = New-Object System.Windows.Forms.ComboBox; $cmbSort.DropDownStyle = 'DropDownList'; $cmbSort.Width = 236; $cmbSort.BackColor = $Col.Card; $cmbSort.ForeColor = $Col.Txt; $cmbSort.FlatStyle = 'Flat'
-foreach ($s in @('Mejor para mi equipo','Más rápidos primero','Tamaño (menor a mayor)','Tamaño (mayor a menor)','Nombre')) { [void]$cmbSort.Items.Add($s) }
+foreach ($s in @('Mejor para mi equipo (solo lo que cabe)','Más rápidos primero','Tamaño (menor a mayor)','Tamaño (mayor a menor)','Nombre')) { [void]$cmbSort.Items.Add($s) }
 $cmbSort.SelectedIndex = 0; $catSideFlow.Controls.Add($cmbSort)
 $catSideFlow.Controls.Add((New-SideLbl 'CATEGORÍA'))
 $catSideFlow.Controls.Add((New-ChipFlow @('Todas','General','Vision','Codigo','Razonamiento','Embeddings','Especializado','Personalizado') $CatNames 'cat'))
@@ -1533,6 +1629,7 @@ function ApplyFilters {
     if ($fs -eq '8-20 GB' -and ($gb -le 8 -or $gb -gt 20)) { continue }
     if ($fs -eq '> 20 GB' -and $gb -le 20) { continue }
     $f = Get-Fit $e; $ff = $Script:F_Fit
+    if ($Script:F_Sort -eq 0 -and -not $f.ok -and -not $Script:Installed.ContainsKey($e.id)) { continue }
     if ($ff -eq 'Compatibles' -and -not $f.ok) { continue }
     if ($ff -eq 'Solo GPU completa' -and $f.mode -ne 'GPU') { continue }
     if ($ff -like 'R*pidos*' -and (-not $f.ok -or $f.tps -lt 12)) { continue }
@@ -1545,7 +1642,7 @@ function ApplyFilters {
     2 { $sorted = @($sel | Sort-Object @{ Expression={ [double]$_.gb } }) }
     3 { $sorted = @($sel | Sort-Object @{ Expression={ [double]$_.gb }; Descending=$true }) }
     4 { $sorted = @($sel | Sort-Object @{ Expression={ $_.name } }) }
-    default { $sorted = @($sel | Sort-Object @{ Expression={ if ((Get-Fit $_).ok) { 0 } else { 1 } } }, @{ Expression={ if ($_.rec) { 0 } else { 1 } } }, @{ Expression={ Sort-Key-Fit $_ } }, @{ Expression={ $_.name } }) }
+    default { $sorted = @($sel | Sort-Object @{ Expression={ if ((Get-Fit $_).ok) { 0 } else { 1 } } }, @{ Expression={ Sort-Key-Fit $_ } }, @{ Expression={ if ($_.rec) { 0 } else { 1 } } }, @{ Expression={ [double]$_.p }; Descending=$true }, @{ Expression={ $_.name } }) }
   }
   foreach ($e in $sorted) { $c = New-ModelCard $e; $Script:CardMap[$e.id] = $c; $catFlow.Controls.Add($c) }
   if ($q -and $q.Length -ge 2) {
@@ -1554,6 +1651,7 @@ function ApplyFilters {
   } elseif ($sorted.Count -eq 0) { $nr = New-Lbl 'No hay modelos que coincidan con los filtros.' $FNorm $Col.Sub; $nr.Margin = New-Object System.Windows.Forms.Padding(20,40,0,0); $catFlow.Controls.Add($nr) }
   $catFlow.ResumeLayout($true)
   $lblCount.Text = ('Mostrando {0} de {1} modelos' -f $sorted.Count,$Script:Catalog.Count)
+  if ($Script:F_Sort -eq 0) { $hid = 0; foreach ($e in $Script:Catalog) { if (-not (Get-Fit $e).ok -and -not $Script:Installed.ContainsKey($e.id)) { $hid++ } }; if ($hid -gt 0) { $lblCount.Text += ('. {0} modelos ocultos porque no caben en tu equipo.' -f $hid) } }
 }
 function Update-CardStates { $Script:LastPct = -1; foreach ($k in @($Script:CardMap.Keys)) { $c = $Script:CardMap[$k]; try { Build-CardActions $c.Tag.e $c.Tag.pn } catch {} } }
 
@@ -1773,7 +1871,7 @@ $lblSum = New-Object System.Windows.Forms.Label; $lblSum.Font = $FSm; $lblSum.Fo
 $hwTop.Controls.Add($boxDet); $hwTop.Controls.Add($boxProf); $hwTop.Controls.Add($boxSum)
 $hwBot = New-Object System.Windows.Forms.Panel; $hwBot.Dock = 'Fill'; $hwBot.Padding = New-Object System.Windows.Forms.Padding(12,4,12,10); $hwBot.BackColor = $Col.Bg
 $hwBar = New-Object System.Windows.Forms.FlowLayoutPanel; $hwBar.Dock = 'Top'; $hwBar.AutoSize = $true; $hwBar.AutoSizeMode = 'GrowAndShrink'; $hwBar.BackColor = $Col.Bg
-$hwBar.Controls.Add((New-Lbl 'RECOMENDADOS PARA ESTE PERFIL (el más capaz que funciona con fluidez en cada categoría)' $FSmB $Col.Sub))
+$hwBar.Controls.Add((New-Lbl 'RECOMENDADOS PARA TU EQUIPO (el modelo más capaz que de verdad cabe y funciona, en cada categoría)' $FSmB $Col.Sub))
 $btnDlRec = New-Btn 'Descargar los marcados' $Col.White $Col.Acc $true; $hwBar.Controls.Add($btnDlRec)
 $lvRec = New-LV @('Categoría=150','Modelo recomendado=240','ID=200','Modo=150','Velocidad est.=120','Tamaño=90','Por qué=420')
 $hwBot.Controls.Add($lvRec); $hwBot.Controls.Add($hwBar)
@@ -1785,7 +1883,19 @@ $btnHwApply.Add_Click({
   $Script:Cfg.MRamBw = [double]$numRamBw.Value; $Script:Cfg.MGpuBw = [double]$numGpuBw.Value; Save-Config
   Build-HwEff; Refresh-Compat; Write-Log 'INFO' 'EQUIPO' ('Perfil aplicado: ' + $Script:HwEff.Label); Set-Status $Script:HwEff.Label })
 $btnRedetect.Add_Click({ [System.Windows.Forms.Cursor]::Current = 'WaitCursor'; $Script:HwDet = Detect-Hardware; Build-HwEff; Fill-HwPage; Refresh-Compat })
-$btnDlRec.Add_Click({ $t = @(Get-Checked $lvRec); foreach ($id in $t) { Enqueue-Download $id $true } })
+$btnDlRec.Add_Click({
+  $t = @(Get-Checked $lvRec); if ($t.Count -eq 0) { foreach ($it in $lvRec.Items) { $t += [string]$it.Tag } }
+  $ok = @(); $no = @(); $nlx = [Environment]::NewLine
+  foreach ($id in $t) {
+    $e = Get-Entry $id; if (-not $e) { continue }
+    $f = Get-Fit $e
+    if ($f.ok -and ($f.disk -or $Script:Installed.ContainsKey($id))) { $ok += $id } else { $no += ($e.name + ' (' + $id + ')') }
+  }
+  $ok = @($ok | Select-Object -Unique)
+  if ($no.Count -gt 0) { MsgInfo ('No se descargan estos modelos porque no caben en la memoria o en el disco de este equipo:' + $nlx + $nlx + ($no -join $nlx)) }
+  if ($ok.Count -eq 0) { if ($no.Count -eq 0) { MsgInfo 'Marca al menos un modelo.' }; return }
+  foreach ($id in $ok) { Enqueue-Download $id $true }
+})
 
 function Fill-HwPage {
   $d = $Script:HwDet; $nl = [Environment]::NewLine
@@ -1796,6 +1906,27 @@ function Fill-HwPage {
   if ($Script:Cfg.HwManual) { $rbMan.Checked = $true } else { $rbDet.Checked = $true }
   if (-not $Script:Cfg.HwManual) { $numRam.Value = [decimal][Math]::Min(1024,[Math]::Max(1,[Math]::Round($d.Ram))); $numVram.Value = [decimal][Math]::Min(512,[Math]::Round($d.Vram)); $chkGpuOk.Checked = $d.GpuOk; $numRamBw.Value = [decimal][Math]::Min(1000,[Math]::Max(5,$d.RamBw)); $numGpuBw.Value = [decimal][Math]::Min(4000,[Math]::Max(20,$d.GpuBw)) }
 }
+function Get-HwBudget {
+  $h = $Script:HwEff; $v = 0.0
+  if ($h.GpuOk) { $v = [Math]::Max(0.0, [double]$h.Vram - 0.7) }
+  $r = [Math]::Max(0.5, [double]$h.Ram * 0.85 - 2.5)
+  return @{ Vram=$v; Ram=$r; Total=($v + $r); Disk=[Math]::Max(0.0, [double]$h.Disk) }
+}
+function Get-BestFor([string]$cat){
+  $best = $null; $bestF = $null
+  foreach ($e in $Script:Catalog) {
+    if ($cat -and [string]$e.cat -ne $cat) { continue }
+    if ($Script:CheckState.ContainsKey($e.id) -and [string]$Script:CheckState[$e.id] -ne '200') { continue }
+    $f = Get-Fit $e
+    if (-not $f.ok) { continue }
+    if (-not $f.disk -and -not $Script:Installed.ContainsKey($e.id)) { continue }
+    if (@($e.caps) -notcontains 'Embeddings' -and $f.tps -lt 4) { continue }
+    if (-not $best) { $best = $e; $bestF = $f; continue }
+    $ep = [double]$e.p; $bp = [double]$best.p
+    if ($ep -gt $bp -or ($ep -eq $bp -and $f.tps -gt $bestF.tps)) { $best = $e; $bestF = $f }
+  }
+  return @{ e=$best; f=$bestF }
+}
 function Update-HwSummary {
   $c = @{ GPU=0; Hibrido=0; CPU=0; NoCabe=0 }
   foreach ($e in $Script:Catalog) { $f = Get-Fit $e; $c[$f.mode]++ }
@@ -1803,22 +1934,20 @@ function Update-HwSummary {
   $lblSum.Text = ('{0}{1}{1}De {2} modelos del catálogo:{1}{1}   ●  {3}  caben completos en la GPU (máxima velocidad){1}   ●  {4}  funcionan con GPU + RAM{1}   ●  {5}  funcionan solo con CPU + RAM (más lentos){1}   ●  {6}  no caben en memoria{1}{1}Memoria útil estimada: {7:N1} GB VRAM + {8:N1} GB RAM{1}{1}Las velocidades son estimaciones (Q4, contexto corto). La real depende del driver, la GPU y el contexto: mídela con "Probar".' -f $h.Label,$nl,$Script:Catalog.Count,$c.GPU,$c.Hibrido,$c.CPU,$c.NoCabe,$(if ($h.GpuOk) { [Math]::Max(0,$h.Vram - 0.7) } else { 0 }),[Math]::Max(0.5,$h.Ram * 0.85 - 2.5))
   $lblHwMini.Text = $h.Label
   $lvRec.BeginUpdate(); $lvRec.Items.Clear()
+  $bud = Get-HwBudget
   foreach ($cat in @(@('General','Asistente general'),@('Vision','Visión / OCR'),@('Codigo','Programación'),@('Razonamiento','Razonamiento'),@('Embeddings','Embeddings (RAG)'),@('Especializado','Traducción / otros'))) {
-    $best = $null; $bestF = $null; $fast = $null; $fastF = $null
-    foreach ($e in $Script:Catalog) {
-      if ($e.cat -ne $cat[0]) { continue }; $f = Get-Fit $e; if (-not $f.ok) { continue }
-      $minT = 10; if ($cat[0] -eq 'Embeddings') { $minT = 0 }
-      if ($f.tps -ge $minT) { if (-not $best -or [double]$e.p -gt [double]$best.p -or ([double]$e.p -eq [double]$best.p -and $f.tps -gt $bestF.tps)) { $best = $e; $bestF = $f } }
-      if (-not $fast -or $f.tps -gt $fastF.tps) { $fast = $e; $fastF = $f }
-    }
-    if (-not $best) { $best = $fast; $bestF = $fastF }
+    $r = Get-BestFor $cat[0]; $best = $r.e; $bestF = $r.f
     if (-not $best) { continue }
     $it = New-Object System.Windows.Forms.ListViewItem($cat[1]); $it.Tag = $best.id; $it.UseItemStyleForSubItems = $false
     [void]$it.SubItems.Add($best.name); [void]$it.SubItems.Add($best.id)
     $s = $it.SubItems.Add($ModeTxt[$bestF.mode]); $s.ForeColor = $ModeCol[$bestF.mode]
     $spt = ('≈ {0} tok/s' -f $bestF.tps); if ($cat[0] -eq 'Embeddings') { $spt = 'rápido' }
-    [void]$it.SubItems.Add($spt); [void]$it.SubItems.Add((Human ($best.gb * 1GB))); [void]$it.SubItems.Add($best.fuerte)
+    [void]$it.SubItems.Add($spt); [void]$it.SubItems.Add((Human ($best.gb * 1GB)))
+    $why = ('necesita ≈{0:N1} GB y el equipo tiene {1:N1} GB útiles  ·  ocupa {2:N1} GB de los {3:N1} GB libres del disco' -f $bestF.need,$bud.Total,$best.gb,$bud.Disk)
+    if ($best.fuerte) { $why = $why + '  ·  ' + $best.fuerte }
+    [void]$it.SubItems.Add($why)
     if ($Script:Installed.ContainsKey($best.id)) { $it.SubItems[1].Text = $best.name + '  (instalado)'; $it.SubItems[1].ForeColor = $Col.Green }
+    else { $it.Checked = $true }
     [void]$lvRec.Items.Add($it)
   }
   $lvRec.EndUpdate()
@@ -2783,8 +2912,11 @@ function Remove-Models($ids){
   if (-not (MsgYes ('¿Quitar de Ollama?{0}{1}{0}{0}Consejo: expórtalos antes al repositorio offline si quieres conservarlos.' -f "`n",($ids -join "`n")))) { return }
   foreach ($id in $ids) {
     try {
-      $p = Split-ModelId $id; $mp = Get-LocalManifestPath $Script:Models $p
-      if (Test-Path -LiteralPath $mp) { $b = 0.0; if ($Script:Installed.ContainsKey($id)) { $b = $Script:Installed[$id].bytes }; Remove-Item -LiteralPath $mp -Force; Write-Log 'INFO' 'QUITAR' ($id + ' eliminado.'); Add-History 'Quitar' $id 'OK' $b 0 '' }
+      $p = Split-ModelId $id; $gone = $false
+      foreach ($mp in @(Get-ManifestCandidates $Script:Models $p)) {
+        if (Test-Path -LiteralPath $mp -PathType Leaf) { Remove-Item -LiteralPath $mp -Force; $gone = $true }
+      }
+      if ($gone) { $b = 0.0; if ($Script:Installed.ContainsKey($id)) { $b = $Script:Installed[$id].bytes }; Write-Log 'INFO' 'QUITAR' ($id + ' eliminado.'); Add-History 'Quitar' $id 'OK' $b 0 '' }
     } catch { Write-Log 'ERROR' 'QUITAR' ('{0}: {1}' -f $id,$_.Exception.Message) }
   }
   Clean-Orphans $false
@@ -2837,7 +2969,7 @@ function Curl-Text([string]$url,[int]$timeout){
 }
 function Get-RemoteSize([string]$id){
   $tmp = Join-Path $Base ('sz-' + [Guid]::NewGuid().ToString('N') + '.json'); [double]$sz = -1
-  try { $code = Get-RegistryManifest $CurlPath $Script:Registry $id $tmp; if ($code -eq '200') { $sz = 0; foreach ($b in @(Get-ManifestBlobs (Get-Content -LiteralPath $tmp -Raw | ConvertFrom-Json))) { $sz += $b.size } } elseif ($code -eq '404') { $sz = -404 } } catch {}
+      try { $code = Get-RegistryManifest $CurlPath $Script:Registry $id $tmp; if ($code -eq '200') { $sz = 0; foreach ($b in @(Get-ManifestBlobs (Get-Content -LiteralPath $tmp -Raw | ConvertFrom-Json))) { $sz += $b.size } } elseif ($code -eq '404') { $sz = -404 } elseif ($code -eq '415') { $sz = -415 } } catch {}
   Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
   return $sz
 }
@@ -2848,6 +2980,7 @@ function Download-ById {
   [System.Windows.Forms.Cursor]::Current = 'WaitCursor'; Set-Status ('Consultando ' + $id + '...')
   $sz = Get-RemoteSize $id
   if ($sz -eq -404) { MsgWarn ('{0} no existe en el registro.' -f $id); return }
+  if ($sz -eq -415) { MsgWarn ('{0} solo tiene version para Apple Silicon (macOS): en Windows no arrancara.' -f $id); return }
   if ($sz -gt 0) { Add-UserEntry $id $sz '' @() 'Personalizado'; $Script:FitCache = @{}; ApplyFilters; Set-Status ('{0}: {1}' -f $id,(Human $sz)) }
   elseif ($sz -lt 0) { if (-not (MsgYes 'No se pudo consultar el registro (¿sin internet?). ¿Poner en cola igualmente? Se reintentará hasta que haya conexión.')) { return } }
   Enqueue-Download $id $false
